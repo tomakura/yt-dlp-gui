@@ -25,13 +25,13 @@
 
 モダンで使いやすい `yt-dlp` のクロスプラットフォーム GUI フロントエンドです。
 
-### 最新リリース: v1.3.3
+### 最新リリース: v1.4.0
 
-- プレビュー取得を高速化し、必要な場合だけ `yt-dlp` にフォールバックするようにしました。
-- `timeout` / 認証要求 / レート制限などのエラーを区別して表示するようにしました。
-- `ffmpeg` の配布元を見直し、macOS Apple Silicon を含む自動導入を安定化しました。
+- 音声の切り出し精度を改善し、指定したサンプルレートを変換に反映します。WAV へのサムネイル埋め込みにも対応しました。
+- キューに追加した時点の形式と保存先を記録し、失敗した項目から再開できます。
+- キャンセル時に保存済みファイルを保護し、yt-dlp と FFmpeg の更新手順を改善しました。
 
-詳細は [ChangeLogs/v1.3.3.md](./ChangeLogs/v1.3.3.md) を参照してください。
+詳細は [ChangeLogs/v1.4.0.md](./ChangeLogs/v1.4.0.md) を参照してください。
 
 ## ✨ 主な機能
 
@@ -121,13 +121,13 @@ yt-dlp・ffmpegは、以下の手順で更新できます。
 
 A modern and user-friendly cross-platform GUI frontend for `yt-dlp`.
 
-### Latest Release: v1.3.3
+### Latest Release: v1.4.0
 
-- Faster preview fetching with `yt-dlp` used only as a fallback when needed.
-- Better error reporting for timeout, authentication-required, and rate-limited cases.
-- More reliable automatic `ffmpeg` installation, including macOS Apple Silicon.
+- Audio clips now use the selected sample rate and more precise boundaries. WAV files can include cover art.
+- Queued items keep their format and destination. Resume the queue from a failed item.
+- Cancelling a download preserves completed files. Updates validate yt-dlp and FFmpeg before replacing installed binaries.
 
-See [ChangeLogs/v1.3.3.md](./ChangeLogs/v1.3.3.md) for details.
+See [ChangeLogs/v1.4.0.md](./ChangeLogs/v1.4.0.md) for details.
 
 ## ✨ Features
 
