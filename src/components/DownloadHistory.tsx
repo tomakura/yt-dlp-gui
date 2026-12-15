@@ -100,7 +100,9 @@ export const DownloadHistory: React.FC<DownloadHistoryProps> = ({
               <div className="flex items-start justify-between gap-2">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
-                    {item.success ? (
+                    {item.status === 'cancelled' ? (
+                      <span className="text-amber-400">{t('cancelledMsg')}</span>
+                    ) : item.success ? (
                       <CheckCircle size={12} className="text-green-400 shrink-0" />
                     ) : (
                       <XCircle size={12} className="text-red-400 shrink-0" />

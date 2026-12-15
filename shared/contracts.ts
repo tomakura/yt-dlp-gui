@@ -17,6 +17,7 @@ export type PreviewErrorCode =
 export type PreviewErrorSource = 'fast' | 'yt_dlp';
 
 export interface DownloadPayload {
+  language: 'ja' | 'en';
   url: string;
   location: string;
   args: string[];

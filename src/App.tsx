@@ -13,7 +13,10 @@ import { QueueList } from './components/QueueList';
 import { FormatOptions, AdvancedOptionsState, DownloadHistoryItem } from './types/options';
 import { Preset } from './types/Preset';
 import { useI18n } from './i18n';
+import { estimateSize } from '../shared/estimate';
+import { parseRange, clipDuration } from '../shared/range';
 import type {
+	DownloadPayload,
 	BinaryUpdateProgress,
 	DownloadResult,
 	InstalledBinaryVersions,
@@ -121,7 +124,7 @@ const safeParseLocalStorage = <T,>(key: string, fallback: T): T => {
 	}
 };
 
-const isValidTimecode = (value: string) => /^\d{2}:\d{2}:\d{2}$/.test(value);
+type QueueItem = { url: string; subfolder?: string; payload?: DownloadPayload };
 const normalizeComparableVersion = (value: string | null | undefined) => {
 	if (!value) return null;
 	const trimmed = value.trim().replace(/^v/i, '');
@@ -136,7 +139,7 @@ const versionsMatch = (a: string | null | undefined, b: string | null | undefine
 };
 
 function App() {
-	const { t } = useI18n();
+	const { t, language } = useI18n();
 	const [url, setUrl] = useState('');
 	const [location, setLocation] = useState(() => {
 		return localStorage.getItem('lastLocation') || '';
@@ -154,7 +157,7 @@ function App() {
 	const theme = themes[currentTheme];
 
 	const [formatOptions, setFormatOptions] = useState<FormatOptions>(() => {
-		const defaultConversion = {
+		const defaultConversion: NonNullable<FormatOptions['conversion']> = {
 			enabled: true,
 			videoCodec: 'h264',
 			videoBitrate: '',
@@ -222,11 +225,17 @@ function App() {
 		localStorage.setItem('autoUpdateBinaries', String(autoUpdateBinaries));
 	}, [autoUpdateBinaries]);
 
+	const activeRequest = useRef<DownloadPayload | null>(null);
+	const activeQueueItem = useRef<QueueItem | null>(null);
+	const [runningItem, setRunningItem] = useState<QueueItem | null>(null);
+	const [queuePaused, setQueuePaused] = useState(false);
+	const [position, setPosition] = useState(0);
+	const [downloadError, setDownloadError] = useState('');
 	// Batch Download Queue
-	const [downloadQueue, setDownloadQueue] = useState<{ url: string; subfolder?: string }[]>(
-		() => safeParseLocalStorage<{ url: string; subfolder?: string }[]>('downloadQueue', [])
+	const [downloadQueue, setDownloadQueue] = useState<QueueItem[]>(
+		() => safeParseLocalStorage<QueueItem[]>('downloadQueue', [])
 	);
-	const [queueResumeReady, setQueueResumeReady] = useState(() => safeParseLocalStorage<{ url: string; subfolder?: string }[]>('downloadQueue', []).length === 0);
+	const [queueResumeReady, setQueueResumeReady] = useState(downloadQueue.length === 0);
 	const [activePage, setActivePage] = useState<'download' | 'history'>('download');
 	const [isQueueOpen, setIsQueueOpen] = useState(false);
 
@@ -246,8 +255,8 @@ function App() {
 	const [favorites, setFavorites] = useState<string[]>(() => safeParseLocalStorage<string[]>('favoriteFolders', []));
 
 	useEffect(() => {
-		localStorage.setItem('downloadQueue', JSON.stringify(downloadQueue));
-	}, [downloadQueue]);
+		localStorage.setItem('downloadQueue', JSON.stringify(runningItem ? [runningItem, ...downloadQueue] : downloadQueue));
+	}, [downloadQueue, runningItem]);
 
 	// Download History State
 	const [downloadHistory, setDownloadHistory] = useState<DownloadHistoryItem[]>(
@@ -259,7 +268,7 @@ function App() {
 
 	// Download Progress State
 	const [downloadProgress, setDownloadProgress] = useState(0);
-	const [currentDownloadUrl, setCurrentDownloadUrl] = useState('');
+
 
 	// Download Progress Details
 	const [downloadSpeed, setDownloadSpeed] = useState<string>('');
@@ -275,99 +284,9 @@ function App() {
 	const [isVideoPreviewExpanded, setIsVideoPreviewExpanded] = useState(true);
 
 	// Calculate estimated size based on format options and video info
-	const estimatedSize = useMemo(() => {
-		const currentVideo = videoInfo || playlistInfo?.entries?.[0];
-		if (!currentVideo) return undefined;
-
-		const duration = currentVideo.duration || 0;
-		const formats = currentVideo.formats || [];
-
-		if (formatOptions.type === 'video') {
-			const videoFormats = formats.filter(f => f.vcodec && f.vcodec !== 'none');
-			const audioFormats = formats.filter(f => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'));
-
-			if (!videoFormats.length) return currentVideo.filesize;
-
-			// Find matching video format based on resolution
-			let matchingVideoFormat;
-			if (formatOptions.videoResolution === 'best') {
-				matchingVideoFormat = [...videoFormats].sort((a, b) => (b.height || 0) - (a.height || 0))[0];
-			} else {
-				const targetHeight = parseInt(formatOptions.videoResolution, 10);
-				if (Number.isFinite(targetHeight)) {
-					matchingVideoFormat = [...videoFormats].sort((a, b) =>
-						Math.abs((a.height || 0) - targetHeight) - Math.abs((b.height || 0) - targetHeight)
-					)[0];
-				} else {
-					matchingVideoFormat = videoFormats[0];
-				}
-			}
-
-			// Get video size
-			let videoSize = matchingVideoFormat?.filesize || matchingVideoFormat?.filesize_approx || 0;
-
-			// If no filesize, estimate from bitrate and duration
-			if (!videoSize && duration > 0) {
-				if (matchingVideoFormat?.tbr) {
-					// tbr is total bitrate in kbps
-					videoSize = Math.round((matchingVideoFormat.tbr * 1000 * duration) / 8);
-				} else {
-					// Fallback based on resolution
-					const height = matchingVideoFormat?.height || 0;
-					let estimatedBitrate = 0;
-					if (height >= 2160) estimatedBitrate = 15000;
-					else if (height >= 1440) estimatedBitrate = 8000;
-					else if (height >= 1080) estimatedBitrate = 3000;
-					else if (height >= 720) estimatedBitrate = 1500;
-					else if (height >= 480) estimatedBitrate = 800;
-					else if (height >= 360) estimatedBitrate = 500;
-					else estimatedBitrate = 300;
-
-					videoSize = Math.round((estimatedBitrate * 1000 * duration) / 8);
-				}
-			}
-
-			// Get best audio size if video doesn't have audio
-			let audioSize = 0;
-			const videoHasAudio = matchingVideoFormat?.acodec && matchingVideoFormat.acodec !== 'none';
-
-			if (!videoHasAudio && audioFormats.length > 0) {
-				const bestAudio = [...audioFormats].sort((a, b) =>
-					(b.filesize || b.filesize_approx || 0) - (a.filesize || a.filesize_approx || 0)
-				)[0];
-				audioSize = bestAudio?.filesize || bestAudio?.filesize_approx || 0;
-
-				// If no audio filesize, estimate (assume ~128kbps audio)
-				if (!audioSize && duration > 0) {
-					audioSize = Math.round((128 * 1000 * duration) / 8);
-				}
-			}
-
-			const totalSize = videoSize + audioSize;
-			return totalSize > 0 ? totalSize : currentVideo.filesize;
-		}
-
-		// For audio, calculate based on duration and bitrate
-		if (!duration || duration <= 0) return undefined;
-
-		let bitrateKbps = 320; // default
-		const bitrateMatch = formatOptions.audioBitrate?.match(/(\d+)/);
-		if (bitrateMatch) {
-			bitrateKbps = parseInt(bitrateMatch[1], 10);
-		}
-
-		if (formatOptions.audioFormat === 'flac') {
-			bitrateKbps = 900; // ~900 kbps average for FLAC
-		} else if (formatOptions.audioFormat === 'wav') {
-			const bitDepth = parseInt(formatOptions.audioBitDepth || '16', 10);
-			const sampleRate = parseInt(formatOptions.audioSampleRate || '48000', 10);
-			const bytesPerSecond = (sampleRate * bitDepth * 2) / 8;
-			return Math.round(duration * bytesPerSecond);
-		}
-
-		const estimatedBytes = Math.round((bitrateKbps * 1000 * duration) / 8 * 1.05);
-		return estimatedBytes;
-	}, [videoInfo, playlistInfo, formatOptions]);
+	const estimatedSize = useMemo(() => estimateSize(
+		videoInfo || playlistInfo?.entries?.[0], formatOptions, advancedOptions.timeRange
+	), [videoInfo, playlistInfo, formatOptions, advancedOptions.timeRange]);
 
 	useEffect(() => {
 		let interval: NodeJS.Timeout;
@@ -554,7 +473,8 @@ function App() {
 			const minutes = Number(ffmpegMatch[2]);
 			const seconds = Number(ffmpegMatch[3]);
 			const elapsedSeconds = hours * 3600 + minutes * 60 + seconds;
-			const sourceDuration = videoInfo?.duration || playlistInfo?.entries?.[0]?.duration || 0;
+			const sourceDuration = clipDuration(videoInfo?.duration || playlistInfo?.entries?.[0]?.duration || 0,
+				activeRequest.current?.advancedOptions.timeRange);
 			if (sourceDuration > 0) {
 				setProgressIndeterminate(false);
 				setDownloadProgress(Math.min((elapsedSeconds / sourceDuration) * 100, 99));
@@ -582,9 +502,9 @@ function App() {
 			lastLoggedDownloadBucketRef.current = bucket;
 			const speed = log.match(/\s+at\s+(\S+\/s)/i)?.[1];
 			const etaText = log.match(/\s+ETA\s+(\S+)/i)?.[1];
-			displayLog = `📥 ダウンロード ${percent.toFixed(1)}%${speed ? ` / ${speed}` : ''}${etaText ? ` / ETA ${etaText}` : ''}`;
+			displayLog = `📥 ${t('download')} ${percent.toFixed(1)}%${speed ? ` / ${speed}` : ''}${etaText ? ` / ETA ${etaText}` : ''}`;
 		} else if (log.includes('Extracting URL:')) {
-			displayLog = `🔎 URLを解析中: ${log.split('Extracting URL:').pop()?.trim() || ''}`;
+			displayLog = `🔎 ${t('progressPreparing')}: ${log.split('Extracting URL:').pop()?.trim() || ''}`;
 		} else if (
 			log.includes('Downloading webpage') ||
 			log.includes('Downloading player') ||
@@ -592,30 +512,30 @@ function App() {
 			log.includes('Downloading web ') ||
 			log.includes('Downloading m3u8 information')
 		) {
-			displayLog = `🌐 情報取得: ${log.replace(/^\[[^\]]+\]\s*/, '')}`;
+			displayLog = `🌐 ${t('fetchingVideoInfo')}: ${log.replace(/^\[[^\]]+\]\s*/, '')}`;
 		} else if (log.includes('Downloading 1 format(s):') || log.includes('Downloading 2 format(s):')) {
-			displayLog = `🎯 取得形式: ${log.split(':').pop()?.trim() || log}`;
+			displayLog = `🎯 ${t('format')}: ${log.split(':').pop()?.trim() || log}`;
 		} else if (log.match(/^\[download\]\s+Destination:/i)) {
-			displayLog = `📄 ダウンロード先: ${log.replace(/^\[download\]\s+Destination:\s*/i, '')}`;
+			displayLog = `📄 ${t('saveTo')}: ${log.replace(/^\[download\]\s+Destination:\s*/i, '')}`;
 		} else if (log.match(/^\[Merger\]\s+Merging formats into/i)) {
-			displayLog = `🔀 映像と音声を結合: ${log.match(/"(.+)"$/)?.[1] || log}`;
+			displayLog = `🔀 ${t('progressMerging')}: ${log.match(/"(.+)"$/)?.[1] || log}`;
 		} else if (log.match(/^\[Video(Convertor|Remuxer)\].*Destination:/i)) {
-			displayLog = `🎞 ffmpeg変換: ${log.replace(/^\[[^\]]+\]\s*/, '')}`;
+			displayLog = `🎞 ${t('progressConvertingVideo')}: ${log.replace(/^\[[^\]]+\]\s*/, '')}`;
 		} else if (log.match(/^\[ExtractAudio\].*Destination:/i)) {
-			displayLog = `🎵 音声変換: ${log.replace(/^\[ExtractAudio\]\s*/, '')}`;
+			displayLog = `🎵 ${t('progressConvertingAudio')}: ${log.replace(/^\[ExtractAudio\]\s*/, '')}`;
 		} else if (log.match(/^\[Metadata\]/i)) {
-			displayLog = `🏷 メタデータ: ${log.replace(/^\[Metadata\]\s*/, '')}`;
+			displayLog = `🏷 ${t('embedMetadata')}: ${log.replace(/^\[Metadata\]\s*/, '')}`;
 		} else if (log.match(/^\[EmbedThumbnail\]/i)) {
-			displayLog = `🖼 サムネイル: ${log.replace(/^\[EmbedThumbnail\]\s*/, '')}`;
+			displayLog = `🖼 ${t('embedThumbnail')}: ${log.replace(/^\[EmbedThumbnail\]\s*/, '')}`;
 		} else if (log.match(/^\[EmbedSubtitle\]/i)) {
-			displayLog = `💬 字幕: ${log.replace(/^\[EmbedSubtitle\]\s*/, '')}`;
+			displayLog = `💬 ${t('embedSubtitles')}: ${log.replace(/^\[EmbedSubtitle\]\s*/, '')}`;
 		} else if (log.match(/^\[postprocess\]\s+\S+\s+(started|finished)$/i)) {
 			const [, processor, state] = log.match(/^\[postprocess\]\s+(\S+)\s+(started|finished)$/i) || [];
 			displayLog = state === 'started'
-				? `⚙️ 後処理開始: ${processor}`
-				: `✅ 後処理完了: ${processor}`;
+				? `⚙️ ${t('progressPostprocessing')}: ${processor}`
+				: `✅ ${t('progressStepFinished', { step: processor })}`;
 		} else if (log.includes('Deleting original file')) {
-			displayLog = `🧹 一時ファイル削除: ${log.replace(/^Deleting original file\s*/i, '')}`;
+			displayLog = `🧹 ${t('progressCleaningUp')}: ${log.replace(/^Deleting original file\s*/i, '')}`;
 		} else if (log.includes('time=')) {
 			const ffmpegMatch = log.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
 			if (!ffmpegMatch) return;
@@ -627,7 +547,7 @@ function App() {
 				return;
 			}
 			lastLoggedFfmpegSecondRef.current = elapsedSeconds;
-			displayLog = `🎞 ffmpeg進捗: ${ffmpegMatch[1]}:${ffmpegMatch[2]}:${ffmpegMatch[3]}`;
+			displayLog = `🎞 ${t('progressTitle')}: ${ffmpegMatch[1]}:${ffmpegMatch[2]}:${ffmpegMatch[3]}`;
 		} else if (
 			log.includes('Formats sorted by:') ||
 			log.includes('Sort order given by extractor:') ||
@@ -666,7 +586,7 @@ function App() {
 
 			return [...prev.slice(-79), displayLog];
 		});
-	}, []);
+	}, [t]);
 
 	const missingElectronApiLoggedRef = useRef(false);
 	const getElectronApi = useCallback((options?: { silent?: boolean }) => {
@@ -677,11 +597,11 @@ function App() {
 
 		if (!options?.silent && !missingElectronApiLoggedRef.current) {
 			missingElectronApiLoggedRef.current = true;
-			setLogs(prev => [...prev.slice(-49), 'Electron preload API is unavailable.']);
+			setLogs(prev => [...prev.slice(-49), t('apiUnavailable')]);
 		}
 
 		return null;
-	}, []);
+	}, [t]);
 
 	// Track the current fetch request to avoid stale results
 	const fetchRequestIdRef = useRef(0);
@@ -805,13 +725,13 @@ function App() {
 			}
 
 			if (!allExist) {
-				setLogs(prev => [...prev, 'Error: yt-dlp or ffmpeg binaries not found.']);
+				setLogs(prev => [...prev, t('binaryNotFound')]);
 				try {
 					const migration = await electronApi.migrateLegacyBinaries();
 					if (migration?.migrated) {
 						setLogs(prev => [
 							...prev,
-							`Migrated legacy binaries: ${migration.copied.join(', ')}`
+							t('migratedFiles', { files: migration.copied.join(', ') })
 						]);
 						const recheck = await electronApi.checkBinaries();
 						const allExistAfter = recheck.ytDlp && recheck.ffmpeg && recheck.ffprobe;
@@ -829,7 +749,8 @@ function App() {
 							}
 						}
 					} else if (migration?.error) {
-						setLogs(prev => [...prev, `Legacy binary migration failed: ${migration.error}`]);
+						const error = migration.error;
+						setLogs(prev => [...prev, t('migrationFailed', { error })]);
 					}
 				} catch (err) {
 					console.error('Failed to migrate legacy binaries', err);
@@ -962,18 +883,6 @@ function App() {
 		};
 	}, [getElectronApi]);
 
-	// Refs to hold current values for download complete callback
-	const currentDownloadUrlRef = React.useRef(currentDownloadUrl);
-	const locationRef = React.useRef(location);
-	const formatTypeRef = React.useRef(formatOptions.type);
-
-	// Keep refs up to date
-	useEffect(() => {
-		currentDownloadUrlRef.current = currentDownloadUrl;
-		locationRef.current = location;
-		formatTypeRef.current = formatOptions.type;
-	}, [currentDownloadUrl, location, formatOptions.type]);
-
 	// Effect for download complete - only register once
 	useEffect(() => {
 		const electronApi = getElectronApi({ silent: true });
@@ -982,28 +891,35 @@ function App() {
 		}
 
 		const removeCompleteListeners = electronApi.onDownloadComplete((result: DownloadResult) => {
+			const request = activeRequest.current;
+			if (!request) return;
+			activeRequest.current = null;
 			setIsDownloading(false);
-
-			if (result.status === 'cancelled') {
-				setStatus('cancelled');
-			} else {
-				setStatus(result.status === 'complete' ? 'complete' : 'error');
+			setDownloadError(result.status === 'error' ? result.message : '');
+			const queued = activeQueueItem.current;
+			activeQueueItem.current = null;
+			if (queued && result.status === 'error') {
+				setDownloadQueue(prev => [queued, ...prev]);
+				setQueuePaused(true);
+				setPosition(prev => Math.max(0, prev - 1));
 			}
+			setRunningItem(null);
+			setStatus(result.status);
 
 			setLogs(prev => [...prev, result.message]);
 			setDownloadProgress(result.status === 'complete' ? 100 : 0);
 
-			// Add to history - use refs to get current values
 			setDownloadHistory(prev => {
 				const historyItem: DownloadHistoryItem = {
 					id: crypto.randomUUID(),
-					url: currentDownloadUrlRef.current,
+					url: request.url,
 					title: result.title || '',
-					location: locationRef.current,
+					location: request.location,
 					filename: result.filename || '',
 					fileSize: result.fileSize || 0,
-					format: formatTypeRef.current,
+					format: request.options.type,
 					timestamp: Date.now(),
+					status: result.status,
 					success: result.success
 				};
 				return [historyItem, ...prev].slice(0, 50); // Keep max 50 items
@@ -1013,7 +929,7 @@ function App() {
 		return () => {
 			removeCompleteListeners();
 		};
-	}, [getElectronApi]); // Register once per API availability
+	}, [getElectronApi]);
 
 	// Save settings when changed
 	useEffect(() => {
@@ -1092,48 +1008,7 @@ function App() {
 	};
 
 
-	// Refactor handleDownload to accept URL override
-	const startDownloadProcess = useCallback((targetUrl: string, subfolder?: string) => {
-		const electronApi = getElectronApi();
-		if (!electronApi) return;
-
-		if (!targetUrl) return;
-		if (binariesExist !== true) {
-			return;
-		}
-		if (!location) {
-			alert(t('selectDestination'));
-			return;
-		}
-
-		if (advancedOptions.timeRange.enabled) {
-			const hasInvalidStart = advancedOptions.timeRange.start && !isValidTimecode(advancedOptions.timeRange.start);
-			const hasInvalidEnd = advancedOptions.timeRange.end && !isValidTimecode(advancedOptions.timeRange.end);
-			if (hasInvalidStart || hasInvalidEnd) {
-				alert(t('invalidTimeRange'));
-				return;
-			}
-		}
-
-		setIsDownloading(true);
-		setStatus('downloading');
-		setProgressStage('downloading');
-		setDownloadProgress(0);
-		setCurrentDownloadUrl(targetUrl);
-		setLogs([t('startingDownload')]);
-		lastLoggedDownloadBucketRef.current = -1;
-		lastLoggedFfmpegSecondRef.current = -1;
-		setProgressPhase('preparing');
-		setProgressSummary(t('progressPreparing'));
-		setProgressDetail(targetUrl);
-		setProgressIndeterminate(true);
-
-		// Reset progress details
-		setDownloadSpeed('');
-		setDownloadedSize('');
-		setTotalSize('');
-		setEta('');
-
+	const makeRequest = useCallback((targetUrl: string, subfolder?: string): DownloadPayload => {
 		const customArgs = customArgsText
 			.split(/\r?\n/)
 			.map(arg => arg.trim())
@@ -1148,37 +1023,60 @@ function App() {
 			finalOutputTemplate = `${subfolder}/` + finalOutputTemplate;
 		}
 		// If it's a playlist (and not a batch import with explicit subfolder), append playlist folder
-		else if (advancedOptions.playlist === 'all' || (playlistInfo && playlistInfo.entries.length > 1)) {
+		else if (advancedOptions.playlist === 'all' || (targetUrl === url && advancedOptions.playlist !== 'single' && playlistInfo && playlistInfo.entries.length > 1)) {
 			finalOutputTemplate = '%(playlist_title)s/' + finalOutputTemplate;
 		}
 
-		electronApi.startDownload({
-			url: targetUrl,
-			location,
-			args: customArgs,
-			options: formatOptions,
-			advancedOptions,
-			videoConversion: formatOptions.conversion,
-			outputTemplate: finalOutputTemplate,
-			notificationsEnabled
-		});
-	}, [advancedOptions, binariesExist, customArgsText, formatOptions, getElectronApi, location, notificationsEnabled, outputTemplate, playlistInfo, t]);
+		return {
+			language, url: targetUrl, location, args: customArgs, options: formatOptions,
+			advancedOptions, videoConversion: formatOptions.conversion,
+			outputTemplate: finalOutputTemplate, notificationsEnabled
+		};
+	}, [advancedOptions, customArgsText, formatOptions, language, location, notificationsEnabled, outputTemplate, playlistInfo, url]);
 
-	// Update original handleDownload to use the new function
+	const validRequest = useCallback((request: DownloadPayload) => {
+		if (!request.location) alert(t('selectDestination'));
+		else if (!parseRange(request.advancedOptions.timeRange)) alert(t('invalidTimeRange'));
+		else return !!request.url;
+		return false;
+	}, [t]);
+
+	const startDownloadProcess = useCallback((request: DownloadPayload) => {
+		const electronApi = getElectronApi();
+		if (!electronApi || activeRequest.current || !binariesExist || !validRequest(request)) return false;
+		electronApi.startDownload(request);
+		activeRequest.current = request;
+		setIsDownloading(true);
+		setStatus('downloading');
+		setProgressStage('downloading');
+		setDownloadProgress(0);
+		setLogs([t('startingDownload')]);
+		lastLoggedDownloadBucketRef.current = -1;
+		lastLoggedFfmpegSecondRef.current = -1;
+		setProgressPhase('preparing');
+		setProgressSummary(t('progressPreparing'));
+		setProgressDetail(request.url);
+		setProgressIndeterminate(true);
+
+		// Reset progress details
+		setDownloadSpeed('');
+		setDownloadedSize('');
+		setTotalSize('');
+		setEta('');
+
+		return true;
+	}, [binariesExist, getElectronApi, t, validRequest]);
+
 	const handleDownload = useCallback(() => {
-		startDownloadProcess(url);
-	}, [startDownloadProcess, url]);
+		if (startDownloadProcess(makeRequest(url))) setPosition(1);
+	}, [makeRequest, startDownloadProcess, url]);
 
 	const handleAddToQueue = useCallback(() => {
-		if (!url) return;
-		if (!location) {
-			alert(t('selectDestination'));
-			return;
-		}
-
-		setDownloadQueue(prev => [...prev, { url }]);
+		const payload = makeRequest(url);
+		if (!validRequest(payload)) return;
+		setDownloadQueue(prev => [...prev, { url, payload }]);
 		setLogs(prev => [...prev, t('queuedForDownload', { url })]);
-	}, [location, t, url]);
+	}, [makeRequest, validRequest, t, url]);
 
 	const handleRemoveQueueItem = useCallback((index: number) => {
 		setDownloadQueue(prev => prev.filter((_, i) => i !== index));
@@ -1198,18 +1096,27 @@ function App() {
 		setDownloadQueue([]);
 	}, []);
 
-	// Queue processing effect - improved
 	useEffect(() => {
-		if (queueResumeReady && binariesExist === true && !isDownloading && downloadQueue.length > 0) {
-			const nextItem = downloadQueue[0];
-			setDownloadQueue(prev => prev.slice(1));
-			// Update URL state for UI consistency
-			setUrl(nextItem.url);
-			setLogs(prev => [...prev, t('startingQueuedDownload', { url: nextItem.url })]);
-			// Start download
-			startDownloadProcess(nextItem.url, nextItem.subfolder);
+		if (isDownloading || !queueResumeReady || !binariesExist) return;
+		if (!downloadQueue.length) {
+			setPosition(0);
+			setQueuePaused(false);
+			return;
 		}
-	}, [binariesExist, downloadQueue, isDownloading, queueResumeReady, startDownloadProcess, t]);
+		if (queuePaused || activeRequest.current) return;
+		const item = downloadQueue[0];
+		// Older saved queues only contain a URL and optional subfolder.
+		const request = item.payload ?? makeRequest(item.url, item.subfolder);
+		if (!startDownloadProcess(request)) {
+			setQueuePaused(true);
+			return;
+		}
+		activeQueueItem.current = item;
+		setRunningItem(item);
+		setPosition(prev => prev + 1);
+		setDownloadQueue(prev => prev.slice(1));
+		setUrl(item.url);
+	}, [binariesExist, downloadQueue, isDownloading, makeRequest, queuePaused, queueResumeReady, startDownloadProcess]);
 
 	const handleBatchImport = async () => {
 		const electronApi = getElectronApi();
@@ -1227,9 +1134,10 @@ function App() {
 				const subfolder = fileName.replace(/\.[^/.]+$/, ""); // Remove extension
 
 				if (urls.length > 0) {
-					const queueItems = urls.map(url => ({ url, subfolder }));
+					const queueItems = urls.map(url => ({ url, subfolder, payload: makeRequest(url, subfolder) }));
+					if (!validRequest(queueItems[0].payload)) return;
 					setDownloadQueue(prev => [...prev, ...queueItems]);
-					setLogs(prev => [...prev, `Added ${urls.length} URLs to queue (Folder: ${subfolder})`]);
+					setLogs(prev => [...prev, t('batchAdded', { count: String(urls.length), subfolder })]);
 				}
 			}
 		} catch (e) {
@@ -1709,20 +1617,24 @@ function App() {
 
 									<div className="flex items-center justify-between text-xs text-gray-300 relative z-50">
 										<div className="flex items-center gap-2">
-											{/* Queue Count removed as requested */}
+											{queuePaused && downloadQueue.length > 0 && !isDownloading && (
+												<button className="text-xs text-amber-300" onClick={() => setQueuePaused(false)}>
+													{t('retryQueue')}
+												</button>
+											)}
 										</div>
 
 										<div className="relative">
 											<button
 												onClick={() => setIsQueueOpen(!isQueueOpen)}
-												className={`flex items-center gap-1 px-3 py-1.5 rounded-lg border transition-all ${isDownloading && downloadQueue.length > 0
+												className={`flex items-center gap-1 px-3 py-1.5 rounded-lg border transition-all ${isDownloading && (downloadQueue.length > 0 || position > 1)
 													? 'bg-blue-500/20 text-blue-300 border-blue-500/30 animate-pulse'
 													: 'bg-white/5 hover:bg-white/10 text-gray-200 border-white/10'
 													}`}
 											>
 												<ClipboardList size={14} />
-												{isDownloading && downloadQueue.length > 0 ? (
-													<span>{t('processing')} {1} / {1 + downloadQueue.length}</span>
+												{isDownloading && (downloadQueue.length > 0 || position > 1) ? (
+													<span>{t('processing')} {position} / {position + downloadQueue.length}</span>
 												) : (
 													<span>{t('viewQueue')} ({downloadQueue.length})</span>
 												)}
@@ -1777,7 +1689,7 @@ function App() {
 																	status === 'complete' ? t('downloadCompleteMsg') :
 																		status === 'downloading' ? t('downloadingMsg') :
 																			status === 'cancelled' ? t('cancelledMsg') :
-																				t('downloadErrorMsg')
+																				downloadError || t('downloadErrorMsg')
 																}
 																onClose={() => setStatus('idle')}
 															/>

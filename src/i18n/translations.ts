@@ -73,7 +73,13 @@ export const translations = {
     timeRange: '時間指定切り抜き',
     startTime: '開始時間',
     endTime: '終了時間',
-    invalidTimeRange: '時間指定は HH:MM:SS 形式で入力してください。',
+    extractingBinaries: 'FFmpeg と ffprobe を展開中...',
+    retryQueue: 'キューを再開',
+    batchAdded: '{count} 件をキューに追加しました（保存先: {subfolder}）',
+    apiUnavailable: 'Electron API を利用できません。',
+    migratedFiles: '移行したファイル: {files}',
+    migrationFailed: 'ファイルの移行に失敗しました: {error}',
+    invalidTimeRange: '開始か終了を HH:MM:SS で入力し、終了は開始より後にしてください。',
 
     // Status
     idle: '待機中',
@@ -357,7 +363,13 @@ export const translations = {
     timeRange: 'Time Range Cut',
     startTime: 'Start Time',
     endTime: 'End Time',
-    invalidTimeRange: 'Time range must use HH:MM:SS format.',
+    extractingBinaries: 'Extracting FFmpeg and ffprobe...',
+    retryQueue: 'Resume queue',
+    batchAdded: 'Added {count} URLs to the queue (folder: {subfolder})',
+    apiUnavailable: 'Electron API is unavailable.',
+    migratedFiles: 'Migrated files: {files}',
+    migrationFailed: 'Migration failed: {error}',
+    invalidTimeRange: 'Enter a start or end in HH:MM:SS. The end must be later than the start.',
 
     // Status
     idle: 'Idle',

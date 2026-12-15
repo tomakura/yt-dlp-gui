@@ -47,4 +47,5 @@ export interface DownloadHistoryItem {
   format: FormatType;
   timestamp: number;
   success: boolean;
+  status?: 'complete' | 'error' | 'cancelled';
 }

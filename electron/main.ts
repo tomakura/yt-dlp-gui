@@ -2,6 +2,8 @@ import { Notification, app, BrowserWindow, dialog, ipcMain, shell } from 'electr
 import path from 'path';
 import fs from 'fs';
 import https from 'https';
+import { runDownload, type DownloadJob } from './download.js';
+import { downloadFile, installBinaries } from './updates.js';
 import { exec, spawn, spawnSync, ChildProcess } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
@@ -174,8 +176,7 @@ const copyBinary = async (from: string, to: string) => {
 
 // Global abort controller for binary downloads
 let binaryDownloadController: AbortController | null = null;
-let activeDownloadProcess: ChildProcess | null = null;
-let isDownloadCancelled = false;
+let activeDownload: DownloadJob | null = null;
 let cachedYtDlpPythonPath: string | null | undefined;
 let cachedJsRuntimeArgs: string[] | undefined;
 let cachedBundledJsRuntimePath: string | null | undefined;
@@ -333,7 +334,7 @@ const createBinaryProgressPayload = (
 ) => ({
   type,
   percent,
-  status,
+  statusKey: status,
   progressData
 } satisfies BinaryUpdateProgress);
 
@@ -585,219 +586,8 @@ const buildFastVideoResult = (video: VideoInfo): VideoInfoResult => ({
   video
 });
 
-const hasUsableFastPreview = (result: VideoInfoResult | null) =>
+const hasUsableFastPreview = (result: VideoInfoResult | null): result is VideoInfoResult =>
   !!result?.video?.title && !!result.video.channel;
-
-const isValidTimecode = (value: string) => /^\d{2}:\d{2}:\d{2}$/.test(value);
-
-const buildDownloadSection = (start?: string, end?: string) => {
-  const normalizedStart = start?.trim() ?? '';
-  const normalizedEnd = end?.trim() ?? '';
-
-  if (normalizedStart && !isValidTimecode(normalizedStart)) {
-    return null;
-  }
-
-  if (normalizedEnd && !isValidTimecode(normalizedEnd)) {
-    return null;
-  }
-
-  if (!normalizedStart && !normalizedEnd) {
-    return null;
-  }
-
-  const rangeStart = normalizedStart || '00:00:00';
-  const rangeEnd = normalizedEnd || 'inf';
-  return `*${rangeStart}-${rangeEnd}`;
-};
-
-const cleanupMediaExtensions = [
-  'mp4',
-  'mkv',
-  'webm',
-  'mov',
-  'm4a',
-  'mp3',
-  'flac',
-  'wav',
-  'aac',
-  'opus',
-  'ogg',
-  'weba',
-  'mka'
-];
-
-const cleanupImageExtensions = ['jpg', 'jpeg', 'png', 'webp'];
-
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-const stripLogPath = (value: string) => value.trim().replace(/^"(.*)"$/, '$1');
-
-const maybeResolveOutputPath = (value: string, baseDir: string) => {
-  const cleaned = stripLogPath(value);
-  if (!cleaned) return null;
-  return path.isAbsolute(cleaned) ? cleaned : path.join(baseDir, cleaned);
-};
-
-const extractFinalOutputPathFromLine = (line: string, baseDir: string) => {
-  const mergerMatch = line.match(/^\[Merger\]\s+Merging formats into "(.+)"$/);
-  if (mergerMatch) {
-    return maybeResolveOutputPath(mergerMatch[1], baseDir);
-  }
-
-  const conversionMatch = line.match(
-    /^\[(ExtractAudio|VideoConvertor|VideoRemuxer|FFmpegConcat)\].*?Destination:\s+(.+)$/
-  );
-  if (conversionMatch) {
-    return maybeResolveOutputPath(conversionMatch[2], baseDir);
-  }
-
-  const moveMatch = line.match(/^\[MoveFiles\]\s+Moving file ".+?" to "(.+)"$/);
-  if (moveMatch) {
-    return maybeResolveOutputPath(moveMatch[1], baseDir);
-  }
-
-  return null;
-};
-
-const getExistingFileSize = (filePath: string) => {
-  try {
-    const stats = fs.statSync(filePath);
-    return stats.isFile() ? stats.size : 0;
-  } catch {
-    return 0;
-  }
-};
-
-const wasFileModifiedDuringRun = (filePath: string, startedAtMs: number) => {
-  try {
-    const stats = fs.statSync(filePath);
-    return stats.isFile() && stats.mtimeMs >= startedAtMs - 5000;
-  } catch {
-    return false;
-  }
-};
-
-const isValidMediaFile = (filePath: string, ffprobePath: string | null) => {
-  const fileSize = getExistingFileSize(filePath);
-  if (fileSize <= 0 || !ffprobePath) {
-    return fileSize > 0;
-  }
-
-  try {
-    const probe = spawnSync(
-      ffprobePath,
-      [
-        '-v',
-        'error',
-        '-show_entries',
-        'stream=codec_type',
-        '-of',
-        'default=noprint_wrappers=1:nokey=1',
-        filePath
-      ],
-      {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: 15000
-      }
-    );
-
-    return probe.status === 0 && /\S/.test(probe.stdout);
-  } catch {
-    return true;
-  }
-};
-
-const findBestExistingOutputPath = (
-  paths: Iterable<string>,
-  ffprobePath: string | null
-) => {
-  const candidates = [...paths]
-    .map((filePath) => ({
-      filePath,
-      size: getExistingFileSize(filePath)
-    }))
-    .filter((candidate) => candidate.size > 0 && isValidMediaFile(candidate.filePath, ffprobePath));
-
-  candidates.sort((a, b) => b.size - a.size);
-  return candidates[0]?.filePath ?? '';
-};
-
-const cleanupYtDlpTemporaryFiles = async (
-  finalFilePath: string,
-  startedAtMs: number,
-  includeThumbnails: boolean
-) => {
-  const finalSize = getExistingFileSize(finalFilePath);
-  if (!finalFilePath || finalSize <= 0) {
-    return [];
-  }
-
-  const finalDir = path.dirname(finalFilePath);
-  const parsed = path.parse(finalFilePath);
-  const stem = parsed.name;
-  const escapedStem = escapeRegExp(stem);
-  const mediaPattern = cleanupMediaExtensions.map(escapeRegExp).join('|');
-  const imagePattern = cleanupImageExtensions.map(escapeRegExp).join('|');
-  const formatFilePattern = new RegExp(`^${escapedStem}\\.f[\\w-]+\\.(${mediaPattern})$`, 'i');
-  const tempMediaPattern = new RegExp(`^${escapedStem}\\.(?:temp|orig|keyframes\\.temp)\\.(${mediaPattern})$`, 'i');
-  const thumbnailPattern = new RegExp(`^${escapedStem}\\.(${imagePattern})$`, 'i');
-  const partialPattern = new RegExp(`^${escapedStem}.*\\.(?:part|ytdl|tmp)$`, 'i');
-  const cleaned: string[] = [];
-
-  let entries: string[] = [];
-  try {
-    entries = await fs.promises.readdir(finalDir);
-  } catch {
-    return cleaned;
-  }
-
-  await Promise.all(entries.map(async (entry) => {
-    const candidate = path.join(finalDir, entry);
-    if (candidate === finalFilePath) return;
-
-    const isKnownTemporaryFile =
-      formatFilePattern.test(entry) ||
-      tempMediaPattern.test(entry) ||
-      partialPattern.test(entry) ||
-      (includeThumbnails && thumbnailPattern.test(entry));
-
-    if (!isKnownTemporaryFile) return;
-
-    try {
-      const stats = await fs.promises.stat(candidate);
-      if (!stats.isFile() || stats.mtimeMs < startedAtMs - 5000) {
-        return;
-      }
-
-      await fs.promises.unlink(candidate);
-      cleaned.push(candidate);
-    } catch {
-      // Ignore cleanup failures. The download result should not depend on best-effort cleanup.
-    }
-  }));
-
-  return cleaned;
-};
-
-const showDownloadNotification = (enabled: boolean, result: DownloadResult) => {
-  if (!enabled || !Notification.isSupported()) {
-    return;
-  }
-
-  const title =
-    result.status === 'complete'
-      ? 'Download complete'
-      : result.status === 'cancelled'
-        ? 'Download cancelled'
-        : 'Download failed';
-
-  new Notification({
-    title,
-    body: result.title || result.message
-  }).show();
-};
 
 const terminateProcessTree = async (proc: ChildProcess | null) => {
   if (!proc?.pid) {
@@ -1115,106 +905,6 @@ const fetchFastPreview = async (request: VideoInfoRequest): Promise<VideoInfoRes
   return fetchFastGenericPreview(normalizedUrl);
 };
 
-const downloadFile = (url: string, destination: string, onProgress?: (percent: number, downloaded: number, total: number, speed: number) => void) =>
-  new Promise<void>((resolve, reject) => {
-    ensureAppPath();
-
-    const makeRequest = (requestUrl: string) => {
-      const file = fs.createWriteStream(destination);
-
-      const req = https.get(requestUrl, (res: any) => {
-        // Handle redirects
-        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          file.close();
-          fs.unlink(destination, () => { }); // Clean up empty file
-          let redirectUrl = res.headers.location;
-          if (redirectUrl.startsWith('/')) {
-            const parsedUrl = new URL(requestUrl);
-            redirectUrl = `${parsedUrl.protocol}//${parsedUrl.host}${redirectUrl}`;
-          } else if (!redirectUrl.startsWith('http')) {
-            const parsedUrl = new URL(requestUrl);
-            const pathParts = parsedUrl.pathname.split('/');
-            pathParts.pop();
-            redirectUrl = `${parsedUrl.protocol}//${parsedUrl.host}${pathParts.join('/')}/${redirectUrl}`;
-          }
-          makeRequest(redirectUrl);
-          return;
-        }
-
-        if (res.statusCode && res.statusCode >= 400) {
-          file.close();
-          reject(new Error(`HTTP Error: ${res.statusCode}`));
-          return;
-        }
-
-        // Track progress
-        const totalSize = parseInt(res.headers['content-length'] || '0', 10);
-        let downloaded = 0;
-        const startTime = Date.now();
-        let lastUpdate = 0;
-
-        res.on('data', (chunk: Buffer) => {
-          downloaded += chunk.length;
-          const now = Date.now();
-
-          // Update every 100ms to avoid excessive IPC
-          if (now - lastUpdate > 100 || downloaded === totalSize) {
-            const elapsed = (now - startTime) / 1000; // seconds
-            const speed = elapsed > 0 ? downloaded / elapsed : 0; // bytes/sec
-
-            if (onProgress) {
-              if (totalSize > 0) {
-                onProgress(Math.round((downloaded / totalSize) * 100), downloaded, totalSize, speed);
-              } else {
-                // No content-length, report bytes downloaded
-                onProgress(-1, downloaded, 0, speed);
-              }
-            }
-            lastUpdate = now;
-          }
-        });
-
-        res.pipe(file);
-        file.on('finish', () => {
-          file.close(() => {
-            if (!isWindows && fs.existsSync(destination)) {
-              try {
-                fs.chmodSync(destination, 0o755);
-              } catch (e) {
-                // Ignore chmod errors, especially for zip files or if file is missing
-              }
-            }
-            resolve();
-          });
-        });
-      });
-
-      req.on('error', (err) => {
-        file.close();
-        // Only unlink if file exists to avoid ENOENT
-        if (fs.existsSync(destination)) {
-          fs.unlink(destination, () => reject(err));
-        } else {
-          reject(err);
-        }
-      });
-
-      // Handle abort
-      if (binaryDownloadController) {
-        binaryDownloadController.signal.addEventListener('abort', () => {
-          req.destroy();
-          file.close();
-          if (fs.existsSync(destination)) {
-            fs.unlink(destination, () => { });
-          }
-          reject(new Error('Download cancelled'));
-        });
-      }
-    };
-
-    makeRequest(url);
-  });
-
 const downloadYtDlp = async (onProgress?: (percent: number, downloaded: number, total: number, speed: number) => void) => {
   const appPath = getManagedBinaryDir();
   const target = path.join(appPath, isWindows ? 'yt-dlp.exe' : 'yt-dlp');
@@ -1223,7 +913,17 @@ const downloadYtDlp = async (onProgress?: (percent: number, downloaded: number, 
     : process.platform === 'darwin'
       ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos'
       : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
-  await downloadFile(url, target, onProgress);
+  ensureAppPath();
+  const staging = await fs.promises.mkdtemp(path.join(appPath, 'yt-dlp-stage-'));
+  const staged = path.join(staging, path.basename(target));
+  const signal = binaryDownloadController?.signal;
+  try {
+    await downloadFile(url, staged, signal, onProgress);
+    await installBinaries([[staged, target]], signal);
+  } finally {
+    await fs.promises.rm(staged, { force: true });
+    await fs.promises.rmdir(staging);
+  }
   onProgress?.(100, 0, 0, 0);
   return target;
 };
@@ -1290,48 +990,6 @@ const removeIfExists = async (targetPath: string) => {
   await fs.promises.rm(targetPath, { recursive: true, force: true });
 };
 
-const installStagedFfmpegBinaries = async (
-  stagedFfmpegPath: string,
-  stagedFfprobePath: string,
-  ffmpegTarget: string,
-  ffprobeTarget: string
-) => {
-  const ffmpegBackup = `${ffmpegTarget}.bak`;
-  const ffprobeBackup = `${ffprobeTarget}.bak`;
-
-  await removeIfExists(ffmpegBackup);
-  await removeIfExists(ffprobeBackup);
-
-  const hadFfmpeg = fs.existsSync(ffmpegTarget);
-  const hadFfprobe = fs.existsSync(ffprobeTarget);
-
-  if (hadFfmpeg) {
-    await fs.promises.rename(ffmpegTarget, ffmpegBackup);
-  }
-  if (hadFfprobe) {
-    await fs.promises.rename(ffprobeTarget, ffprobeBackup);
-  }
-
-  try {
-    await fs.promises.rename(stagedFfmpegPath, ffmpegTarget);
-    await fs.promises.rename(stagedFfprobePath, ffprobeTarget);
-    await removeIfExists(ffmpegBackup);
-    await removeIfExists(ffprobeBackup);
-  } catch (error) {
-    await removeIfExists(ffmpegTarget);
-    await removeIfExists(ffprobeTarget);
-
-    if (fs.existsSync(ffmpegBackup)) {
-      await fs.promises.rename(ffmpegBackup, ffmpegTarget);
-    }
-    if (fs.existsSync(ffprobeBackup)) {
-      await fs.promises.rename(ffprobeBackup, ffprobeTarget);
-    }
-
-    throw error;
-  }
-};
-
 const downloadFfmpeg = async (onProgress?: (percent: number, downloaded: number, total: number, speed: number) => void, onStatus?: (status: string) => void) => {
   const appPath = getManagedBinaryDir();
   const ffmpegTarget = path.join(appPath, isWindows ? 'ffmpeg.exe' : 'ffmpeg');
@@ -1342,17 +1000,15 @@ const downloadFfmpeg = async (onProgress?: (percent: number, downloaded: number,
   }
 
   const url = `https://github.com/Tyrrrz/FFmpegBin/releases/latest/download/${assetName}`;
-  const tempFile = path.join(appPath, 'ffmpeg-temp.zip');
-  const stagingDir = path.join(appPath, `ffmpeg-stage-${Date.now()}`);
+  ensureAppPath();
+  const stagingDir = await fs.promises.mkdtemp(path.join(appPath, 'ffmpeg-stage-'));
+  const tempFile = path.join(stagingDir, 'ffmpeg.zip');
   const stagedFfmpegPath = path.join(stagingDir, isWindows ? 'ffmpeg.exe' : 'ffmpeg');
   const stagedFfprobePath = path.join(stagingDir, isWindows ? 'ffprobe.exe' : 'ffprobe');
 
   try {
-    await removeIfExists(stagingDir);
-    await fs.promises.mkdir(stagingDir, { recursive: true });
-
-    onStatus?.(`ffmpeg をダウンロード中 (${assetName})...`);
-    await downloadFile(url, tempFile, (p, downloaded, total, speed) => {
+    onStatus?.('startingFfmpegUpdate');
+    await downloadFile(url, tempFile, binaryDownloadController?.signal, (p, downloaded, total, speed) => {
       if (p >= 0) {
         onProgress?.(Math.round(p * 0.8), downloaded, total, speed);
       } else if (downloaded) {
@@ -1360,7 +1016,7 @@ const downloadFfmpeg = async (onProgress?: (percent: number, downloaded: number,
       }
     });
 
-    onStatus?.('ffmpeg/ffprobe を展開中...');
+    onStatus?.('extractingBinaries');
     onProgress?.(85, 0, 0, 0);
 
     await extractFfmpegZip(tempFile, stagingDir);
@@ -1378,44 +1034,20 @@ const downloadFfmpeg = async (onProgress?: (percent: number, downloaded: number,
       } catch { }
     }
 
-    await installStagedFfmpegBinaries(stagedFfmpegPath, stagedFfprobePath, ffmpegTarget, ffprobeTarget);
+    await installBinaries([[stagedFfmpegPath, ffmpegTarget], [stagedFfprobePath, ffprobeTarget]], binaryDownloadController?.signal);
 
     onProgress?.(95, 0, 0, 0);
-    onStatus?.('クリーンアップ中...');
-
-    // Clean up temp file
-    if (fs.existsSync(tempFile)) {
-      fs.unlinkSync(tempFile);
-    }
-    await removeIfExists(stagingDir);
+    onStatus?.('progressCleaningUp');
 
     onProgress?.(100, 0, 0, 0);
-
     return ffmpegTarget;
-  } catch (e) {
-    // Clean up on failure
-    if (fs.existsSync(tempFile)) {
-      fs.unlinkSync(tempFile);
-    }
+  } finally {
     await removeIfExists(stagingDir);
-    throw e;
   }
 };
 
 const installFfmpeg = async () => {
   return downloadFfmpeg();
-};
-
-const formatProgressDetails = (downloaded: number, total: number, speed: number) => {
-  const mbDownloaded = (downloaded / 1024 / 1024).toFixed(1);
-  const mbTotal = (total / 1024 / 1024).toFixed(1);
-  const mbSpeed = (speed / 1024 / 1024).toFixed(1);
-
-  if (total > 0) {
-    return `${mbDownloaded}MB / ${mbTotal}MB (${mbSpeed} MB/s)`;
-  } else {
-    return `${mbDownloaded}MB (${mbSpeed} MB/s)`;
-  }
 };
 
 const createWindow = () => {
@@ -1593,9 +1225,10 @@ ipcMain.handle('get-latest-binary-versions', async (): Promise<LatestBinaryVersi
 });
 
 ipcMain.handle('cancel-download', () => {
-  if (activeDownloadProcess) {
-    isDownloadCancelled = true;
-    void terminateProcessTree(activeDownloadProcess);
+  if (activeDownload) {
+    activeDownload.cancelled = true;
+    activeDownload.conversion?.abort();
+    if (activeDownload.process) void terminateProcessTree(activeDownload.process);
     return true;
   }
   return false;
@@ -1665,10 +1298,11 @@ ipcMain.handle('get-binary-versions', async (): Promise<InstalledBinaryVersions>
 });
 
 ipcMain.handle('update-ytdlp', async (event) => {
+  if (binaryDownloadController) return false;
   try {
     binaryDownloadController = new AbortController();
     const [window] = BrowserWindow.getAllWindows();
-    let currentStatus = 'yt-dlp をダウンロード中...';
+    let currentStatus = 'startingYtDlpUpdate';
     const sendProgress = (percent: number, status: string, progressData?: BinaryProgressData) => {
       window?.webContents.send('binary-update-progress', createBinaryProgressPayload('ytdlp', percent, status, progressData));
     };
@@ -1676,11 +1310,9 @@ ipcMain.handle('update-ytdlp', async (event) => {
     await downloadYtDlp((percent, downloaded, total, speed) => {
       const progressData = { downloaded, total, speed };
       if (percent >= 0) {
-        const details = formatProgressDetails(downloaded, total, speed);
-        sendProgress(percent, `${currentStatus} ${percent}% - ${details}`, progressData);
+        sendProgress(percent, currentStatus, progressData);
       } else if (downloaded) {
-        const details = formatProgressDetails(downloaded, 0, speed);
-        sendProgress(-1, `${currentStatus} ${details}`, progressData);
+        sendProgress(-1, currentStatus, progressData);
       }
     });
     binaryDownloadController = null;
@@ -1700,10 +1332,11 @@ ipcMain.handle('update-ytdlp', async (event) => {
 });
 
 ipcMain.handle('update-ffmpeg', async (event) => {
+  if (binaryDownloadController) return false;
   try {
     binaryDownloadController = new AbortController();
     const [window] = BrowserWindow.getAllWindows();
-    let currentStatus = 'ffmpeg をダウンロード中...';
+    let currentStatus = 'startingFfmpegUpdate';
     const sendProgress = (percent: number, status: string, progressData?: BinaryProgressData) => {
       window?.webContents.send('binary-update-progress', createBinaryProgressPayload('ffmpeg', percent, status, progressData));
     };
@@ -1712,11 +1345,9 @@ ipcMain.handle('update-ffmpeg', async (event) => {
       (percent, downloaded, total, speed) => {
         const progressData = { downloaded, total, speed };
         if (percent >= 0) {
-          const details = formatProgressDetails(downloaded, total, speed);
-          sendProgress(percent, `${currentStatus} ${percent}% - ${details}`, progressData);
+          sendProgress(percent, currentStatus, progressData);
         } else if (downloaded) {
-          const details = formatProgressDetails(downloaded, 0, speed);
-          sendProgress(-1, `${currentStatus} ${details}`, progressData);
+          sendProgress(-1, currentStatus, progressData);
         }
       },
       (status) => {
@@ -1744,17 +1375,17 @@ ipcMain.handle('update-ffmpeg', async (event) => {
 ipcMain.handle('cancel-binary-download', () => {
   if (binaryDownloadController) {
     binaryDownloadController.abort();
-    binaryDownloadController = null;
     return true;
   }
   return false;
 });
 
 ipcMain.handle('download-binaries', async () => {
+  if (binaryDownloadController) return false;
   try {
     binaryDownloadController = new AbortController();
     const [window] = BrowserWindow.getAllWindows();
-    let currentStatus = 'yt-dlp をダウンロード中...';
+    let currentStatus = 'startingYtDlpUpdate';
 
     const sendProgress = (percent: number, status: string, progressData?: BinaryProgressData) => {
       window?.webContents.send('binary-update-progress', createBinaryProgressPayload('all', percent, status, progressData));
@@ -1768,29 +1399,25 @@ ipcMain.handle('download-binaries', async () => {
       if (percent >= 0) {
         // Map 0-100% to 0-20%
         const overallPercent = Math.round(percent * 0.2);
-        const details = formatProgressDetails(downloaded, total, speed);
-        sendProgress(overallPercent, `${currentStatus} ${percent}% - ${details}`, progressData);
+        sendProgress(overallPercent, currentStatus, progressData);
       } else if (downloaded) {
-        const details = formatProgressDetails(downloaded, 0, speed);
-        sendProgress(-1, `${currentStatus} ${details}`, progressData);
+        sendProgress(-1, currentStatus, progressData);
       }
     });
 
-    sendProgress(20, 'yt-dlp のダウンロード完了');
+    sendProgress(20, 'ytDlpUpdateComplete');
 
     // 2. Download ffmpeg (20-100%)
-    currentStatus = 'ffmpeg をダウンロード中...';
+    currentStatus = 'startingFfmpegUpdate';
     await downloadFfmpeg(
       (percent, downloaded, total, speed) => {
         const progressData = { downloaded, total, speed };
         if (percent >= 0) {
           // Map 0-100% to 20-100% (range of 80%)
           const overallPercent = 20 + Math.round(percent * 0.8);
-          const details = formatProgressDetails(downloaded, total, speed);
-          sendProgress(overallPercent, `${currentStatus} ${percent}% - ${details}`, progressData);
+          sendProgress(overallPercent, currentStatus, progressData);
         } else if (downloaded) {
-          const details = formatProgressDetails(downloaded, 0, speed);
-          sendProgress(-1, `${currentStatus} ${details}`, progressData);
+          sendProgress(-1, currentStatus, progressData);
         }
       },
       (status) => {
@@ -1819,394 +1446,36 @@ ipcMain.on('open-folder', (_event, folderPath: string) => {
 });
 
 ipcMain.on('download', async (event, payload: DownloadPayload) => {
-  const ytDlpInvocation = resolveYtDlpInvocation();
-  const ffmpegPath = resolveFfmpegPath();
-  const ffprobePath = resolveFfprobePath();
-  const jsRuntimeArgs = resolveJsRuntimeArgs();
-  const titleMarker = '__YTDLP_GUI_TITLE__:';
-  const pathMarker = '__YTDLP_GUI_PATH__:';
-
-  if (!ytDlpInvocation) {
-    const result: DownloadResult = {
-      status: 'error',
-      success: false,
-      message: 'yt-dlp が見つかりませんでした。'
-    };
-    event.reply('download-complete', result);
-    showDownloadNotification(payload.notificationsEnabled, result);
+  const tr = (ja: string, en: string) => payload.language === 'en' ? en : ja;
+  if (activeDownload) {
+    event.reply('download-complete', { status: 'error', success: false, message: tr('ダウンロード中です。', 'A download is running.') });
     return;
   }
-
-  // Check execution permissions
+  const job: DownloadJob = { cancelled: false };
+  activeDownload = job;
+  const progress = (line: string) => event.reply('download-progress', line);
+  let result: DownloadResult;
   try {
-    if (!isWindows && ytDlpInvocation.argsPrefix.length === 0) {
-      fs.accessSync(ytDlpInvocation.command, fs.constants.X_OK);
-    }
-  } catch (e) {
-    try {
-      fs.chmodSync(ytDlpInvocation.command, 0o755);
-    } catch (e2: any) {
-      const result: DownloadResult = {
-        status: 'error',
-        success: false,
-        message: `yt-dlp の実行権限がありません: ${e2.message}`
-      };
-      event.reply('download-complete', result);
-      showDownloadNotification(payload.notificationsEnabled, result);
-      return;
-    }
-  }
-
-  if (payload.advancedOptions.timeRange?.enabled) {
-    const section = buildDownloadSection(
-      payload.advancedOptions.timeRange.start,
-      payload.advancedOptions.timeRange.end
-    );
-
-    if (!section) {
-      const result: DownloadResult = {
-        status: 'error',
-        success: false,
-        message: '時間指定の形式が正しくありません。HH:MM:SS で入力してください。'
-      };
-      event.reply('download-complete', result);
-      showDownloadNotification(payload.notificationsEnabled, result);
-      return;
-    }
-  }
-
-  event.reply('download-progress', '📥 yt-dlpを呼び出しています...');
-  event.reply('download-progress', `🔗 URL: ${payload.url}`);
-  event.reply('download-progress', `🛠 yt-dlp Path: ${[ytDlpInvocation.command, ...ytDlpInvocation.argsPrefix].join(' ')}`);
-  if (jsRuntimeArgs.length >= 2) {
-    event.reply('download-progress', `🧠 JS Runtime: ${jsRuntimeArgs[1]}`);
-  }
-
-  const outputPath = path.join(payload.location, payload.outputTemplate || '%(title)s.%(ext)s');
-  event.reply('download-progress', `📁 出力先テンプレート: ${outputPath}`);
-
-  const args: string[] = [
-    ...ytDlpInvocation.argsPrefix,
-    payload.url,
-    '-o',
-    outputPath,
-    '--no-mtime',
-    '--no-update',
-    '--newline',
-    '--color',
-    'never',
-    '--progress-template',
-    'postprocess:[postprocess] %(progress._default_template)s',
-    '--print', `before_dl:${titleMarker}%(title)s`,
-    '--print', `after_move:${pathMarker}%(filepath)s`,
-  ];
-
-  if (jsRuntimeArgs.length > 0) {
-    args.push(...jsRuntimeArgs);
-  }
-
-  if (ffmpegPath && ffprobePath && ffmpegPath !== 'ffmpeg') {
-    args.push('--ffmpeg-location', path.dirname(ffmpegPath));
-    event.reply('download-progress', `🧰 ffmpeg Path: ${ffmpegPath}`);
-  } else if (ffmpegPath) {
-    event.reply('download-progress', `🧰 ffmpeg Path: ${ffmpegPath}`);
-  }
-
-  // Advanced options (only for video mode or applicable audio options)
-  if (payload.advancedOptions.embedThumbnail) {
-    const shouldSkipThumbnailEmbed =
-      payload.options.type === 'audio' &&
-      payload.options.audioFormat === 'wav';
-
-    if (shouldSkipThumbnailEmbed) {
-      event.reply('download-progress', '⚠️ WAV ではサムネイル埋め込みをスキップします。');
-    } else if (payload.options.type === 'audio') {
-      args.push('--convert-thumbnails', 'jpg');
-      args.push('--embed-thumbnail');
-    } else {
-      args.push('--embed-thumbnail');
-    }
-  }
-  if (payload.advancedOptions.addMetadata) args.push('--add-metadata');
-
-  // Video-only options
-  if (payload.options.type === 'video') {
-    if (payload.advancedOptions.embedSubs) args.push('--embed-subs');
-    if (payload.advancedOptions.writeAutoSub) args.push('--write-auto-sub');
-    if (payload.advancedOptions.splitChapters) args.push('--split-chapters');
-  }
-
-  if (payload.advancedOptions.cookiesBrowser !== 'none') {
-    args.push('--cookies-from-browser', payload.advancedOptions.cookiesBrowser);
-  }
-
-  if (payload.advancedOptions.timeRange?.enabled) {
-    const section = buildDownloadSection(
-      payload.advancedOptions.timeRange.start,
-      payload.advancedOptions.timeRange.end
-    );
-    if (section) {
-      args.push('--download-sections', section);
-    }
-  }
-
-  if (payload.advancedOptions.playlist === 'single') args.push('--no-playlist');
-  if (payload.advancedOptions.playlist === 'all') args.push('--yes-playlist');
-
-  if (payload.options.type === 'audio') {
-    event.reply('download-progress', `🎵 音声形式: ${payload.options.audioFormat.toUpperCase()}`);
-
-    args.push(
-      '-x',
-      '--audio-format',
-      payload.options.audioFormat
-    );
-
-    // WAV uses bit depth instead of bitrate
-    if (payload.options.audioFormat === 'wav') {
-      event.reply('download-progress', `📊 ビット深度: ${payload.options.audioBitDepth || '16'}bit`);
-      // WAV doesn't support --audio-quality, use postprocessor args for bit depth
-      const bitDepth = payload.options.audioBitDepth || '16';
-      args.push('--postprocessor-args', `ExtractAudio+ffmpeg_o:-acodec pcm_s${bitDepth}le`);
-    } else {
-      event.reply('download-progress', `📊 ビットレート: ${payload.options.audioBitrate}`);
-      args.push('--audio-quality', payload.options.audioBitrate);
-    }
-  } else {
-    event.reply('download-progress', `🎬 動画形式: ${payload.options.videoContainer.toUpperCase()}`);
-    event.reply('download-progress', `📐 解像度: ${payload.options.videoResolution}`);
-
-    if (payload.options.videoResolution !== 'best') {
-      const height = payload.options.videoResolution.replace('p', '');
-      args.push('-f', `bestvideo[height<=${height}]+bestaudio/best`);
-    } else {
-      args.push('-f', 'bestvideo+bestaudio/best');
-    }
-    args.push('--merge-output-format', payload.options.videoContainer);
-
-    // Video conversion options
-    if (payload.videoConversion?.enabled) {
-      event.reply('download-progress', `🔄 変換オプション: 動画コーデック=${payload.videoConversion.videoCodec}, 音声コーデック=${payload.videoConversion.audioCodec}`);
-
-      const postArgs: string[] = [];
-
-      if (payload.videoConversion.videoCodec !== 'copy') {
-        const codecMap: Record<string, string> = {
-          'h264': 'libx264',
-          'h265': 'libx265',
-          'vp9': 'libvpx-vp9',
-          'av1': 'libaom-av1'
-        };
-        postArgs.push(`-c:v ${codecMap[payload.videoConversion.videoCodec]}`);
-        if (payload.videoConversion.videoBitrate) {
-          postArgs.push(`-b:v ${payload.videoConversion.videoBitrate}`);
-        }
-      }
-
-      if (payload.videoConversion.audioCodec !== 'copy') {
-        const audioCodecMap: Record<string, string> = {
-          'aac': 'aac',
-          'mp3': 'libmp3lame',
-          'opus': 'libopus'
-        };
-        postArgs.push(`-c:a ${audioCodecMap[payload.videoConversion.audioCodec]}`);
-        if (payload.videoConversion.audioBitrate) {
-          postArgs.push(`-b:a ${payload.videoConversion.audioBitrate}`);
-        }
-      }
-
-      if (postArgs.length > 0) {
-        args.push('--recode-video', payload.options.videoContainer);
-        const ffmpegOutputArgs = postArgs.join(' ');
-        args.push('--postprocessor-args', `Merger+ffmpeg_o:${ffmpegOutputArgs}`);
-        args.push('--postprocessor-args', `VideoConvertor+ffmpeg_o:${ffmpegOutputArgs}`);
-      }
-    }
-  }
-
-  if (payload.args?.length) {
-    args.push(...payload.args);
-  }
-
-  event.reply('download-progress', '⏳ ダウンロードを開始します...');
-
-  let downloadedTitle = '';
-  let downloadedFilepath = '';
-  const startedAtMs = Date.now();
-  const finalCandidatePaths = new Set<string>();
-  const recentErrorLines: string[] = [];
-
-  const sendCompletion = (result: DownloadResult) => {
-    event.reply('download-complete', result);
-    showDownloadNotification(payload.notificationsEnabled, result);
-  };
-
-  isDownloadCancelled = false;
-  activeDownloadProcess = spawn(ytDlpInvocation.command, args, {
-    windowsHide: true,
-    env: buildYtDlpEnv(),
-    detached: !isWindows
-  });
-
-  const forwardOutput = (chunk: string, onLine: (line: string) => void, bufferRef: { current: string }) => {
-    bufferRef.current += chunk.replace(/\r/g, '\n');
-    const lines = bufferRef.current.split('\n');
-    bufferRef.current = lines.pop() ?? '';
-
-    lines
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .forEach(onLine);
-  };
-
-  const stdoutBuffer = { current: '' };
-  const stderrBuffer = { current: '' };
-
-  if (activeDownloadProcess.stdout) {
-    activeDownloadProcess.stdout.setEncoding('utf8');
-    activeDownloadProcess.stdout.on('data', (data: string) => {
-      forwardOutput(String(data), (line) => {
-        if (line.startsWith(titleMarker)) {
-          downloadedTitle = line.slice(titleMarker.length);
-          return;
-        }
-
-        if (line.startsWith(pathMarker)) {
-          downloadedFilepath = line.slice(pathMarker.length);
-          finalCandidatePaths.add(downloadedFilepath);
-          return;
-        }
-
-        const candidatePath = extractFinalOutputPathFromLine(line, payload.location);
-        if (candidatePath) {
-          finalCandidatePaths.add(candidatePath);
-        }
-
-        if (/ERROR:|WARNING:|failed|Unable to|PostProcessingError/i.test(line)) {
-          recentErrorLines.push(line);
-          recentErrorLines.splice(0, Math.max(0, recentErrorLines.length - 10));
-        }
-
-        event.reply('download-progress', line);
-      }, stdoutBuffer);
+    result = await runDownload(payload, job, progress, {
+      ytDlpInvocation: resolveYtDlpInvocation(), ffmpegPath: resolveFfmpegPath(), ffprobePath: resolveFfprobePath(),
+      jsRuntimeArgs: resolveJsRuntimeArgs(), env: buildYtDlpEnv(), userData: app.getPath('userData'), temp: app.getPath('temp')
     });
-
-    activeDownloadProcess.stdout.on('end', () => {
-      const lastLine = stdoutBuffer.current.trim();
-      if (lastLine) {
-        event.reply('download-progress', lastLine);
-      }
-    });
+  } catch (error) {
+    result = { status: 'error', success: false, message: error instanceof Error ? error.message : String(error) };
+  } finally {
+    activeDownload = null;
   }
-
-  if (activeDownloadProcess.stderr) {
-    activeDownloadProcess.stderr.setEncoding('utf8');
-    activeDownloadProcess.stderr.on('data', (data: string) => {
-      forwardOutput(String(data), (line) => {
-        if (/ERROR:|WARNING:|failed|Unable to|PostProcessingError/i.test(line)) {
-          recentErrorLines.push(line);
-          recentErrorLines.splice(0, Math.max(0, recentErrorLines.length - 10));
-        }
-        event.reply('download-progress', line);
-      }, stderrBuffer);
-    });
-
-    activeDownloadProcess.stderr.on('end', () => {
-      const lastLine = stderrBuffer.current.trim();
-      if (lastLine) {
-        event.reply('download-progress', lastLine);
-      }
-    });
+  if (job.cancelled) {
+    result = { status: 'cancelled', success: false, message: tr('キャンセルしました。', 'Download cancelled.') };
   }
-
-  activeDownloadProcess.on('error', (error) => {
-    event.reply('download-progress', `❌ エラー: ${error.message}`);
-    sendCompletion({
-      status: 'error',
-      success: false,
-      message: 'ダウンロード開始に失敗しました。'
-    });
-  });
-
-  activeDownloadProcess.on('close', async (code) => {
-    activeDownloadProcess = null;
-
-    if (isDownloadCancelled) {
-      if (downloadedFilepath && fs.existsSync(downloadedFilepath)) {
-        await fs.promises.unlink(downloadedFilepath).catch(() => undefined);
-      }
-      event.reply('download-progress', '🚫 ダウンロードをキャンセルしました。');
-      sendCompletion({
-        status: 'cancelled',
-        success: false,
-        message: 'ダウンロードをキャンセルしました。',
-        title: downloadedTitle,
-        filename: downloadedFilepath
-      });
-      return;
-    }
-
-    if (!downloadedFilepath) {
-      downloadedFilepath = findBestExistingOutputPath(finalCandidatePaths, ffprobePath);
-    }
-
-    const isGeneratedMediaUsable = downloadedFilepath
-      ? isValidMediaFile(downloadedFilepath, ffprobePath) &&
-        wasFileModifiedDuringRun(downloadedFilepath, startedAtMs)
-      : false;
-    const fileSize = downloadedFilepath ? getExistingFileSize(downloadedFilepath) : 0;
-
-    if (code === 0) {
-      const cleanedFiles = await cleanupYtDlpTemporaryFiles(
-        downloadedFilepath,
-        startedAtMs,
-        payload.advancedOptions.embedThumbnail
-      );
-      if (cleanedFiles.length) {
-        event.reply('download-progress', `🧹 一時ファイルを削除しました: ${cleanedFiles.map(file => path.basename(file)).join(', ')}`);
-      }
-      event.reply('download-progress', '✅ ダウンロードが完了しました！');
-      sendCompletion({
-        status: 'complete',
-        success: true,
-        message: 'ダウンロードが完了しました。',
-        title: downloadedTitle,
-        filename: downloadedFilepath,
-        fileSize
-      });
-    } else if (isGeneratedMediaUsable) {
-      const cleanedFiles = await cleanupYtDlpTemporaryFiles(
-        downloadedFilepath,
-        startedAtMs,
-        payload.advancedOptions.embedThumbnail
-      );
-      if (cleanedFiles.length) {
-        event.reply('download-progress', `🧹 一時ファイルを削除しました: ${cleanedFiles.map(file => path.basename(file)).join(', ')}`);
-      }
-      event.reply('download-progress', `⚠️ 後処理で警告がありましたが、出力ファイルは生成されています。終了コード: ${code}`);
-      if (recentErrorLines.length) {
-        event.reply('download-progress', `⚠️ 後処理の詳細: ${recentErrorLines[recentErrorLines.length - 1]}`);
-      }
-      sendCompletion({
-        status: 'complete',
-        success: true,
-        message: 'ダウンロードは完了しました（後処理で警告がありました）。',
-        title: downloadedTitle,
-        filename: downloadedFilepath,
-        fileSize
-      });
-    } else {
-      event.reply('download-progress', `❌ エラーが発生しました (コード: ${code})`);
-      sendCompletion({
-        status: 'error',
-        success: false,
-        message: `エラーが発生しました (コード: ${code})`,
-        title: downloadedTitle,
-        filename: downloadedFilepath,
-        fileSize
-      });
-    }
-  });
+  event.reply('download-complete', result);
+  if (payload.notificationsEnabled && Notification.isSupported()) {
+    new Notification({
+      title: result.success ? tr('ダウンロード完了', 'Download complete')
+        : job.cancelled ? tr('キャンセル', 'Cancelled') : tr('ダウンロード失敗', 'Download failed'),
+      body: result.success && result.title || result.message
+    }).show();
+  }
 });
 
 ipcMain.handle('check-app-update', async () => {
